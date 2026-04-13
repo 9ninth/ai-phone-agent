@@ -1,0 +1,6 @@
+flask==3.1.1
+flask-sock==0.7.0
+flask-cloudflared==0.0.15
+azure-communication-callautomation==1.5.0
+python-dotenv==1.1.0
+websockets>=13.0
