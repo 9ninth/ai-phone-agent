@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Nethen — AI Phone Agent</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/dashboard.css" />
+</head>
+<body>
+  <div class="grid-bg" aria-hidden="true"></div>
+
+  <!-- ================================================================== -->
+  <!--  TOP BAR                                                            -->
+  <!-- ================================================================== -->
+  <header class="topbar">
+    <div class="topbar__left">
+      <span class="wordmark"><em>Nethen</em></span>
+      <span class="topbar__slash">/</span>
+      <span class="topbar__sub">AI Phone Agent</span>
+    </div>
+
+    <div class="topbar__center">
+      <div class="pill" id="server-pill" data-status="unknown" title="Server status">
+        <span class="pill__dot"></span>
+        <span class="pill__label" id="server-pill-label">checking</span>
+      </div>
+      <div class="pill pill--pulse" id="call-pill" hidden>
+        <span class="pill__dot"></span>
+        <span class="pill__label">call active</span>
+      </div>
+    </div>
+
+    <div class="topbar__right">
+      <button
+        type="button"
+        class="iconbtn"
+        id="btn-config"
+        aria-label="Open configuration"
+        title="Configuration"
+      >
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <path
+            d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm9 4a9.05 9.05 0 0 0-.13-1.5l2-1.55-2-3.46-2.36.94a9.07 9.07 0 0 0-2.6-1.5L15.5 2h-7l-.41 2.93a9.07 9.07 0 0 0-2.6 1.5l-2.36-.94-2 3.46 2 1.55A9.18 9.18 0 0 0 3 12c0 .5.04 1 .13 1.5l-2 1.55 2 3.46 2.36-.94c.78.64 1.66 1.15 2.6 1.5L8.5 22h7l.41-2.93a9.07 9.07 0 0 0 2.6-1.5l2.36.94 2-3.46-2-1.55c.09-.5.13-1 .13-1.5Z"
+            fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"
+          />
+        </svg>
+        <span>config</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- ================================================================== -->
+  <!--  MAIN GRID                                                           -->
+  <!-- ================================================================== -->
+  <main class="main">
+    <!-- LEFT COLUMN -->
+    <section class="col col--left">
+
+      <!-- CALL COMPOSER -->
+      <article class="card card--composer" id="composer-card">
+        <header class="card__head">
+          <h2 class="card__title">
+            <span class="bracket">[</span> place call <span class="bracket">]</span>
+          </h2>
+          <span class="card__meta mono" id="composer-status">idle</span>
+        </header>
+
+        <div class="card__body" data-state="idle">
+          <!-- idle state -->
+          <div class="composer-idle" data-view="idle">
+            <label class="field">
+              <span class="field__label">target</span>
+              <input
+                type="tel"
+                id="input-target"
+                class="input input--mono"
+                placeholder="+15555550123"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <span class="field__hint mono">E.164 format</span>
+            </label>
+
+            <label class="field">
+              <span class="field__label">
+                system prompt
+                <span class="field__badge" id="prompt-badge">default</span>
+              </span>
+              <textarea
+                id="input-prompt"
+                class="input input--area"
+                rows="4"
+                placeholder="Leave empty to use the default Nethen prompt..."
+                spellcheck="false"
+              ></textarea>
+            </label>
+
+            <div class="composer-actions">
+              <button type="button" class="btn btn--primary" id="btn-call">
+                <span class="btn__glyph" aria-hidden="true">◉</span>
+                place call
+              </button>
+              <span class="composer-actions__hint mono">enter to dial</span>
+            </div>
+          </div>
+
+          <!-- live state -->
+          <div class="composer-live" data-view="live" hidden>
+            <div class="live-grid">
+              <div class="live-cell">
+                <span class="live-cell__label">connection id</span>
+                <button type="button" class="copy mono" id="live-connid" title="Click to copy">
+                  <span id="live-connid-text">—</span>
+                  <span class="copy__hint">copy</span>
+                </button>
+              </div>
+              <div class="live-cell">
+                <span class="live-cell__label">elapsed</span>
+                <span class="live-timer mono tabular" id="live-timer">00:00</span>
+              </div>
+              <div class="live-cell">
+                <span class="live-cell__label">target</span>
+                <span class="live-cell__value mono" id="live-target">—</span>
+              </div>
+              <div class="live-cell">
+                <span class="live-cell__label">voice</span>
+                <span class="live-cell__value mono" id="live-voice">—</span>
+              </div>
+            </div>
+
+            <div class="live-waveform" aria-hidden="true">
+              <span></span><span></span><span></span><span></span><span></span>
+              <span></span><span></span><span></span><span></span><span></span>
+              <span></span><span></span><span></span><span></span><span></span>
+            </div>
+
+            <div class="composer-actions">
+              <button type="button" class="btn btn--danger" id="btn-hangup">
+                <span class="btn__glyph" aria-hidden="true">■</span>
+                hang up
+              </button>
+              <span class="composer-actions__hint mono">esc to hang up</span>
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <!-- TRANSCRIPT -->
+      <article class="card card--transcript">
+        <header class="card__head">
+          <h2 class="card__title">
+            <span class="bracket">[</span> live transcript <span class="bracket">]</span>
+          </h2>
+          <div class="card__tools">
+            <label class="switch" title="Keep transcript pinned to bottom">
+              <input type="checkbox" id="toggle-autoscroll" checked />
+              <span class="switch__track"><span class="switch__thumb"></span></span>
+              <span class="switch__label">autoscroll</span>
+            </label>
+            <button type="button" class="ghostbtn mono" id="btn-clear-transcript">clear</button>
+          </div>
+        </header>
+
+        <div class="transcript" id="transcript">
+          <div class="transcript__empty" id="transcript-empty">
+            <div class="transcript__empty-ascii mono">
+              ┌─────────────────────────────┐<br/>
+              │&nbsp;&nbsp;&nbsp;waiting for call&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;│<br/>
+              └─────────────────────────────┘
+            </div>
+            <div class="transcript__empty-sub">
+              Transcript events will stream here when a call is active.
+            </div>
+          </div>
+          <ol class="transcript__list" id="transcript-list"></ol>
+        </div>
+
+        <footer class="card__foot mono">
+          <span class="legend"><span class="lane-dot lane-dot--caller"></span>caller</span>
+          <span class="legend"><span class="lane-dot lane-dot--nethen"></span>nethen</span>
+          <span class="legend"><span class="lane-dot lane-dot--inject"></span>inject</span>
+          <span class="legend"><span class="lane-dot lane-dot--whisper"></span>whisper</span>
+          <span class="legend"><span class="lane-dot lane-dot--system"></span>system</span>
+        </footer>
+      </article>
+    </section>
+
+    <!-- RIGHT COLUMN -->
+    <aside class="col col--right">
+
+      <!-- INJECT -->
+      <article class="card card--inject" id="inject-card" data-disabled="true">
+        <header class="card__head">
+          <h2 class="card__title">
+            <span class="bracket">[</span> inject prompt <span class="bracket">]</span>
+          </h2>
+          <span class="card__meta mono">mid-call steering</span>
+        </header>
+
+        <div class="card__body">
+          <p class="inject__hint">
+            Send text into the active Gemini session to steer the agent's next response.
+          </p>
+          <textarea
+            id="input-inject"
+            class="input input--area"
+            rows="4"
+            placeholder="e.g. wrap up politely and ask for a callback number"
+            spellcheck="false"
+          ></textarea>
+          <div class="inject__actions">
+            <button type="button" class="btn btn--primary btn--sm" id="btn-inject" disabled>
+              <span class="btn__glyph" aria-hidden="true">→</span>
+              <span class="btn__label">no active call</span>
+            </button>
+            <span class="inject__shortcut mono">⌘ + enter</span>
+          </div>
+        </div>
+      </article>
+
+      <!-- RECORDINGS -->
+      <article class="card card--recordings">
+        <header class="card__head">
+          <h2 class="card__title">
+            <span class="bracket">[</span> recent calls <span class="bracket">]</span>
+          </h2>
+          <button type="button" class="ghostbtn mono" id="btn-refresh-recordings">refresh</button>
+        </header>
+
+        <div class="recordings" id="recordings">
+          <div class="recordings__empty mono" id="recordings-empty">
+            no recordings yet
+          </div>
+          <ul class="recordings__list" id="recordings-list"></ul>
+        </div>
+      </article>
+    </aside>
+  </main>
+
+  <!-- ================================================================== -->
+  <!--  CONFIG DRAWER                                                       -->
+  <!-- ================================================================== -->
+  <div class="drawer" id="drawer" hidden>
+    <div class="drawer__backdrop" data-close></div>
+    <aside class="drawer__panel" role="dialog" aria-label="Configuration">
+      <header class="drawer__head">
+        <h2 class="drawer__title">
+          <span class="bracket">[</span> environment <span class="bracket">]</span>
+        </h2>
+        <button type="button" class="iconbtn iconbtn--ghost" data-close aria-label="Close">
+          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+            <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </header>
+
+      <form class="drawer__form" id="config-form">
+        <section class="drawer__section">
+          <h3 class="drawer__section-title mono">telephony</h3>
+
+          <label class="field field--secret">
+            <span class="field__label">ACS_CONNECTION_STRING</span>
+            <div class="secret">
+              <input type="password" class="input input--mono" data-key="ACS_CONNECTION_STRING" data-secret="true" autocomplete="off" spellcheck="false" />
+              <button type="button" class="secret__reveal" data-reveal>reveal</button>
+            </div>
+          </label>
+
+          <label class="field">
+            <span class="field__label">ACS_PHONE_NUMBER</span>
+            <input type="text" class="input input--mono" data-key="ACS_PHONE_NUMBER" placeholder="+15555550123" autocomplete="off" spellcheck="false" />
+          </label>
+
+          <label class="field">
+            <span class="field__label">TARGET_PHONE_NUMBER</span>
+            <input type="text" class="input input--mono" data-key="TARGET_PHONE_NUMBER" placeholder="+15555550123" autocomplete="off" spellcheck="false" />
+          </label>
+        </section>
+
+        <section class="drawer__section">
+          <h3 class="drawer__section-title mono">gemini</h3>
+
+          <label class="field field--secret">
+            <span class="field__label">GEMINI_API_KEY</span>
+            <div class="secret">
+              <input type="password" class="input input--mono" data-key="GEMINI_API_KEY" data-secret="true" autocomplete="off" spellcheck="false" />
+              <button type="button" class="secret__reveal" data-reveal>reveal</button>
+            </div>
+          </label>
+
+          <label class="field">
+            <span class="field__label">GEMINI_VOICE</span>
+            <select class="input input--mono" data-key="GEMINI_VOICE">
+              <option value="Kore">Kore</option>
+              <option value="Puck">Puck</option>
+              <option value="Charon">Charon</option>
+              <option value="Fenrir">Fenrir</option>
+              <option value="Aoede">Aoede</option>
+            </select>
+          </label>
+        </section>
+
+        <section class="drawer__section">
+          <h3 class="drawer__section-title mono">server</h3>
+
+          <label class="field field--secret">
+            <span class="field__label">AUTH_TOKEN</span>
+            <div class="secret">
+              <input type="password" class="input input--mono" data-key="AUTH_TOKEN" data-secret="true" autocomplete="off" spellcheck="false" />
+              <button type="button" class="secret__reveal" data-reveal>reveal</button>
+            </div>
+          </label>
+
+          <label class="field field--row">
+            <span class="field__label">WHISPER_ENABLED</span>
+            <label class="switch switch--inline">
+              <input type="checkbox" data-key="WHISPER_ENABLED" data-type="bool" />
+              <span class="switch__track"><span class="switch__thumb"></span></span>
+            </label>
+          </label>
+
+          <label class="field">
+            <span class="field__label">PORT</span>
+            <input type="number" class="input input--mono" data-key="PORT" min="1" max="65535" step="1" />
+          </label>
+        </section>
+      </form>
+
+      <footer class="drawer__foot">
+        <span class="drawer__note mono">.env is updated in place</span>
+        <button type="button" class="btn btn--primary" id="btn-save-config">save</button>
+      </footer>
+    </aside>
+  </div>
+
+  <!-- ================================================================== -->
+  <!--  HANGUP CONFIRM                                                      -->
+  <!-- ================================================================== -->
+  <div class="modal" id="modal-hangup" hidden>
+    <div class="modal__backdrop" data-modal-close></div>
+    <div class="modal__panel" role="dialog" aria-labelledby="modal-hangup-title">
+      <h3 id="modal-hangup-title" class="modal__title">End active call?</h3>
+      <p class="modal__body">
+        This terminates the active ACS call connection and closes the Gemini session.
+        Any in-flight transcript data will be flushed to disk.
+      </p>
+      <div class="modal__actions">
+        <button type="button" class="btn btn--ghost" data-modal-close>cancel</button>
+        <button type="button" class="btn btn--danger" id="btn-hangup-confirm">confirm end</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================================================================== -->
+  <!--  TOAST STACK                                                         -->
+  <!-- ================================================================== -->
+  <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+
+  <script type="module" src="/static/dashboard.js"></script>
+</body>
+</html>

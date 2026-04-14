@@ -17,6 +17,7 @@ Usage:
 """
 
 import os
+import sys
 import json
 import time
 import base64
@@ -28,9 +29,13 @@ import asyncio
 import re
 import subprocess
 import wave
-from datetime import datetime
+import glob
+from datetime import datetime, timezone
 from functools import wraps
-from flask import Flask, request, Response, jsonify
+from flask import (
+    Flask, request, Response, jsonify,
+    render_template, send_from_directory, stream_with_context,
+)
 from flask_sock import Sock
 from dotenv import load_dotenv
 from azure.communication.callautomation import (
@@ -86,7 +91,20 @@ GEMINI_VOICE = os.getenv("GEMINI_VOICE", "Kore")
 # ---------------------------------------------------------------------------
 # Flask + WebSocket
 # ---------------------------------------------------------------------------
-app = Flask(__name__)
+def _resource_root() -> str:
+    """Return directory holding templates/ and static/, PyInstaller-aware."""
+    base = getattr(sys, "_MEIPASS", None)
+    if base and os.path.isdir(os.path.join(base, "templates")):
+        return base
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+_RES_ROOT = _resource_root()
+app = Flask(
+    __name__,
+    template_folder=os.path.join(_RES_ROOT, "templates"),
+    static_folder=os.path.join(_RES_ROOT, "static"),
+)
 sock = Sock(app)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -723,6 +741,246 @@ def start_tunnel(port):
             pass
     threading.Thread(target=_drain, daemon=True).start()
     return url, proc
+
+
+# ---------------------------------------------------------------------------
+# Dashboard routes
+# ---------------------------------------------------------------------------
+SECRET_CONFIG_KEYS = {"ACS_CONNECTION_STRING", "GEMINI_API_KEY", "AUTH_TOKEN"}
+DASHBOARD_CONFIG_KEYS = [
+    "ACS_CONNECTION_STRING",
+    "ACS_PHONE_NUMBER",
+    "TARGET_PHONE_NUMBER",
+    "GEMINI_API_KEY",
+    "GEMINI_VOICE",
+    "AUTH_TOKEN",
+    "WHISPER_ENABLED",
+    "WHISPER_MODEL",
+    "PORT",
+]
+
+
+def _mask_secret(value: str) -> str:
+    if not value:
+        return ""
+    tail = value[-4:] if len(value) >= 4 else value
+    return ("\u2022" * 8) + tail
+
+
+def _env_path() -> str:
+    """.env next to main.py in dev, next to the exe when frozen."""
+    if getattr(sys, "frozen", False):
+        return os.path.join(os.path.dirname(sys.executable), ".env")
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+
+
+def _read_env_file() -> "list[tuple[str, str, str]]":
+    """Return list of (raw_line, key, value). Preserves comments/blank as ('',  '', '')."""
+    path = _env_path()
+    out = []
+    if not os.path.exists(path):
+        return out
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            raw = line.rstrip("\n")
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                out.append((raw, "", ""))
+                continue
+            k, _, v = stripped.partition("=")
+            out.append((raw, k.strip(), v.strip().strip('"').strip("'")))
+    return out
+
+
+def _write_env_file(updates: "dict[str, str]") -> None:
+    path = _env_path()
+    existing = _read_env_file()
+    seen = set()
+    out_lines = []
+    for raw, k, _v in existing:
+        if k and k in updates:
+            out_lines.append(f"{k}={updates[k]}")
+            seen.add(k)
+        else:
+            out_lines.append(raw)
+    for k, v in updates.items():
+        if k not in seen:
+            out_lines.append(f"{k}={v}")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(out_lines) + "\n")
+
+
+@app.route("/dashboard")
+def dashboard():
+    return render_template("dashboard.html")
+
+
+@app.route("/dashboard/config", methods=["GET"])
+def dashboard_config_get():
+    result = {}
+    for key in DASHBOARD_CONFIG_KEYS:
+        val = os.getenv(key, "")
+        if key in SECRET_CONFIG_KEYS:
+            result[key] = _mask_secret(val) if val else ""
+        else:
+            result[key] = val
+    return jsonify(result)
+
+
+@app.route("/dashboard/config", methods=["POST"])
+@require_auth
+def dashboard_config_post():
+    payload = request.get_json(silent=True) or {}
+    updates = {}
+    for key, val in payload.items():
+        if key not in DASHBOARD_CONFIG_KEYS:
+            continue
+        updates[key] = "" if val is None else str(val)
+    if not updates:
+        return jsonify({"status": "noop"})
+    try:
+        _write_env_file(updates)
+    except OSError as e:
+        return jsonify({"error": f"could not write .env: {e}"}), 500
+    # Reflect non-secret changes into the running process where it's safe.
+    for k, v in updates.items():
+        os.environ[k] = v
+    return jsonify({"status": "saved", "keys": sorted(updates.keys())})
+
+
+def _recordings_index() -> "list[dict]":
+    """Scan recordings/ and summarize each call."""
+    items = []
+    if not os.path.isdir(RECORDINGS_DIR):
+        return items
+    for jsonl_path in sorted(
+        glob.glob(os.path.join(RECORDINGS_DIR, "call_*.jsonl")),
+        key=os.path.getmtime,
+        reverse=True,
+    ):
+        name = os.path.basename(jsonl_path)
+        stem = name[:-6]  # drop .jsonl
+        base = os.path.join(RECORDINGS_DIR, stem)
+        caller_wav = base + "_caller.wav"
+        nethen_wav = base + "_nethen.wav"
+
+        call_id = ""
+        short_id = stem.rsplit("_", 1)[-1]
+        start_ts = None
+        end_ts = None
+        try:
+            with open(jsonl_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if obj.get("kind") == "call_start":
+                        start_ts = obj.get("ts")
+                        if obj.get("call_id"):
+                            call_id = obj["call_id"]
+                    if obj.get("ts") is not None:
+                        end_ts = obj["ts"]
+        except OSError:
+            continue
+
+        if start_ts is None:
+            start_ts = os.path.getmtime(jsonl_path)
+
+        duration = None
+        if start_ts is not None and end_ts is not None:
+            duration = max(0.0, end_ts - start_ts)
+
+        items.append({
+            "call_id": call_id,
+            "short_id": short_id,
+            "start_iso": datetime.fromtimestamp(start_ts, tz=timezone.utc).isoformat(),
+            "duration_seconds": duration,
+            "has_caller_wav": os.path.exists(caller_wav),
+            "has_nethen_wav": os.path.exists(nethen_wav),
+            "transcript_name": name,
+            "caller_wav_name": os.path.basename(caller_wav),
+            "nethen_wav_name": os.path.basename(nethen_wav),
+        })
+    return items
+
+
+@app.route("/dashboard/recordings", methods=["GET"])
+def dashboard_recordings_list():
+    return jsonify({"recordings": _recordings_index()})
+
+
+@app.route("/dashboard/recordings/<path:filename>", methods=["GET"])
+def dashboard_recording_file(filename):
+    # send_from_directory resolves against RECORDINGS_DIR and blocks traversal.
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", filename):
+        return jsonify({"error": "invalid filename"}), 400
+    if not (filename.endswith(".jsonl") or filename.endswith(".wav")):
+        return jsonify({"error": "unsupported file"}), 400
+    return send_from_directory(RECORDINGS_DIR, filename, as_attachment=False)
+
+
+def _active_transcript_path() -> "str | None":
+    with recording_lock:
+        path = current_recording.get("transcript_path")
+    if path:
+        return path
+    # Fall back to the most recent jsonl so post-call viewers can scrub.
+    candidates = sorted(
+        glob.glob(os.path.join(RECORDINGS_DIR, "call_*.jsonl")),
+        key=os.path.getmtime,
+        reverse=True,
+    )
+    return candidates[0] if candidates else None
+
+
+@app.route("/dashboard/transcript-stream")
+def dashboard_transcript_stream():
+    """Server-Sent Events tail of the current/most-recent transcript."""
+
+    def gen():
+        last_path = None
+        last_size = 0
+        last_hb = time.time()
+        while True:
+            path = _active_transcript_path()
+            if path and path != last_path:
+                last_path = path
+                last_size = 0  # new file — start from the top
+            if path and os.path.exists(path):
+                try:
+                    size = os.path.getsize(path)
+                    if size > last_size:
+                        with open(path, "r", encoding="utf-8") as f:
+                            f.seek(last_size)
+                            chunk = f.read()
+                        last_size = size
+                        for line in chunk.splitlines():
+                            line = line.strip()
+                            if not line:
+                                continue
+                            yield f"event: transcript\ndata: {line}\n\n"
+                        last_hb = time.time()
+                    elif size < last_size:
+                        # file was rotated/truncated
+                        last_size = 0
+                except OSError:
+                    pass
+
+            if time.time() - last_hb >= 15:
+                yield f"event: heartbeat\ndata: {int(time.time())}\n\n"
+                last_hb = time.time()
+            time.sleep(0.5)
+
+    return Response(
+        stream_with_context(gen()),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 if __name__ == "__main__":
