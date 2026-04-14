@@ -4,3 +4,8 @@ flask-cloudflared==0.0.15
 azure-communication-callautomation==1.5.0
 python-dotenv==1.1.0
 websockets>=13.0
+
+# Optional — enable parallel Whisper transcription of caller audio.
+# Set WHISPER_ENABLED=1 in .env to activate. Safe to leave installed but disabled.
+faster-whisper>=1.0
+numpy>=1.26

@@ -4,14 +4,21 @@ AI Phone Agent — ACS + Gemini Live API real-time voice conversation.
 Dials a phone number, bridges the call audio bidirectionally with Gemini
 Live API so the caller talks to an AI agent in real time.
 
+Features:
+  - Live injection (/inject) to steer the agent mid-call
+  - Optional endpoint auth via AUTH_TOKEN env var
+  - Per-call transcripts + raw audio recordings in recordings/
+  - Optional parallel Whisper transcription of caller audio
+
 Usage:
-  1. Set .env with ACS + Gemini credentials
+  1. Set .env with ACS + Gemini credentials (see .env.example)
   2. python main.py
   3. POST /call  or  POST /call?target=+1XXXXXXXXXX
 """
 
 import os
 import json
+import time
 import base64
 import audioop
 import logging
@@ -20,7 +27,10 @@ import queue
 import asyncio
 import re
 import subprocess
-from flask import Flask, request, Response
+import wave
+from datetime import datetime
+from functools import wraps
+from flask import Flask, request, Response, jsonify
 from flask_sock import Sock
 from dotenv import load_dotenv
 from azure.communication.callautomation import (
@@ -51,6 +61,19 @@ GEMINI_WS_URL = (
 )
 PORT = int(os.getenv("PORT", "8080"))
 
+# Optional shared-secret for /call, /inject, /hangup. Empty → endpoints are open.
+AUTH_TOKEN = os.getenv("AUTH_TOKEN", "")
+
+# Parallel Whisper transcription of caller audio (independent of Gemini's own ASR).
+WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "0").lower() in ("1", "true", "yes")
+WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL", "base")
+WHISPER_CHUNK_SECONDS = float(os.getenv("WHISPER_CHUNK_SECONDS", "4"))
+
+RECORDINGS_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "recordings"
+)
+os.makedirs(RECORDINGS_DIR, exist_ok=True)
+
 DEFAULT_SYSTEM_PROMPT = (
     "You are an AI phone agent calling on behalf of the user. "
     "Keep your responses conversational, concise, and natural — "
@@ -72,8 +95,188 @@ tunnel_url = None
 call_connection_id = None
 
 # Thread-safe queue for injecting text into the live Gemini session.
-# /inject puts strings here; the async injector task in gemini_session drains it.
 inject_queue: "queue.Queue[str]" = queue.Queue()
+
+
+# ---------------------------------------------------------------------------
+# Auth
+# ---------------------------------------------------------------------------
+def require_auth(f):
+    """Gate an endpoint behind AUTH_TOKEN. Token from X-Auth header or ?auth=."""
+    @wraps(f)
+    def wrapped(*args, **kwargs):
+        if AUTH_TOKEN:
+            supplied = request.headers.get("X-Auth") or request.args.get("auth", "")
+            if supplied != AUTH_TOKEN:
+                return jsonify({"error": "unauthorized"}), 401
+        return f(*args, **kwargs)
+    return wrapped
+
+
+# ---------------------------------------------------------------------------
+# Per-call recording (transcript JSONL + raw PCM → WAV on disconnect)
+# ---------------------------------------------------------------------------
+current_recording: dict = {}
+recording_lock = threading.Lock()
+
+
+def start_recording(call_id: str):
+    """Initialize buffers for a new call."""
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    short = (call_id or "unknown")[:8]
+    base = os.path.join(RECORDINGS_DIR, f"call_{ts}_{short}")
+    with recording_lock:
+        current_recording.clear()
+        current_recording.update({
+            "call_id": call_id,
+            "start_ts": time.time(),
+            "transcript_path": base + ".jsonl",
+            "caller_wav_path": base + "_caller.wav",
+            "nethen_wav_path": base + "_nethen.wav",
+            "caller_pcm": bytearray(),
+            "nethen_pcm": bytearray(),
+        })
+    logger.info("Recording started: %s", base)
+    log_event("call_start", {"call_id": call_id})
+
+
+def log_event(kind: str, data):
+    """Append a JSONL entry to the active call transcript."""
+    with recording_lock:
+        path = current_recording.get("transcript_path")
+    if not path:
+        return
+    entry = {"ts": time.time(), "kind": kind}
+    if isinstance(data, str):
+        entry["text"] = data
+    elif isinstance(data, dict):
+        entry.update(data)
+    else:
+        entry["data"] = str(data)
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as e:
+        logger.warning("transcript write failed: %s", e)
+
+
+def append_pcm(direction: str, pcm: bytes):
+    """Accumulate PCM bytes for caller or nethen WAV file (both 16kHz mono)."""
+    key = f"{direction}_pcm"
+    with recording_lock:
+        buf = current_recording.get(key)
+        if buf is not None:
+            buf.extend(pcm)
+
+
+def finalize_recording():
+    """Flush buffered PCM to WAV and write a call_end entry."""
+    with recording_lock:
+        if not current_recording:
+            return
+        rec = dict(current_recording)
+        current_recording.clear()
+
+    for direction in ("caller", "nethen"):
+        pcm = rec.get(f"{direction}_pcm")
+        wav_path = rec.get(f"{direction}_wav_path")
+        if not pcm or not wav_path:
+            continue
+        try:
+            with wave.open(wav_path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(bytes(pcm))
+            duration = len(pcm) / (16000 * 2)
+            logger.info("Saved %s (%.1fs)", os.path.basename(wav_path), duration)
+        except OSError as e:
+            logger.warning("wav write failed: %s", e)
+
+    log_path = rec.get("transcript_path")
+    if log_path and os.path.exists(log_path):
+        try:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"ts": time.time(), "kind": "call_end"}) + "\n")
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Optional parallel Whisper transcription of caller audio
+# ---------------------------------------------------------------------------
+_whisper_model = None
+_whisper_model_lock = threading.Lock()
+
+
+def _load_whisper():
+    global _whisper_model
+    if _whisper_model is not None:
+        return _whisper_model
+    with _whisper_model_lock:
+        if _whisper_model is None:
+            from faster_whisper import WhisperModel
+            logger.info("Loading Whisper model (%s)...", WHISPER_MODEL_SIZE)
+            _whisper_model = WhisperModel(
+                WHISPER_MODEL_SIZE, device="cpu", compute_type="int8"
+            )
+    return _whisper_model
+
+
+def whisper_worker(pcm_q: "queue.Queue[bytes]", stop_event: threading.Event):
+    """Drain caller PCM chunks, transcribe in the background, log results."""
+    try:
+        import numpy as np
+        model = _load_whisper()
+    except Exception as e:
+        logger.warning("Whisper disabled (%s)", e)
+        # Drain queue so producer doesn't block
+        while not stop_event.is_set():
+            try:
+                if pcm_q.get(timeout=0.5) is None:
+                    return
+            except queue.Empty:
+                continue
+        return
+
+    sample_rate = 16000
+    chunk_bytes = int(sample_rate * 2 * WHISPER_CHUNK_SECONDS)
+    buf = bytearray()
+    last_flush = time.time()
+
+    def flush():
+        nonlocal buf
+        if not buf:
+            return
+        audio = np.frombuffer(bytes(buf), dtype=np.int16).astype(np.float32) / 32768.0
+        buf = bytearray()
+        try:
+            segments, _ = model.transcribe(
+                audio, language="en", beam_size=1, no_speech_threshold=0.5
+            )
+            text = " ".join(s.text.strip() for s in segments).strip()
+        except Exception as e:
+            logger.warning("Whisper transcribe error: %s", e)
+            return
+        if text:
+            logger.info("[WhisperCaller]: %s", text)
+            log_event("whisper_caller", text)
+
+    while not stop_event.is_set():
+        try:
+            pcm = pcm_q.get(timeout=0.5)
+        except queue.Empty:
+            if buf and time.time() - last_flush > WHISPER_CHUNK_SECONDS * 1.5:
+                flush()
+                last_flush = time.time()
+            continue
+        if pcm is None:
+            break
+        buf.extend(pcm)
+        if len(buf) >= chunk_bytes:
+            flush()
+            last_flush = time.time()
+    flush()
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +304,6 @@ async def gemini_session(to_gemini_q, from_gemini_q, stop_event):
     logger.info("Connecting to Gemini Live API (%s)...", GEMINI_MODEL)
 
     async with websockets.connect(GEMINI_WS_URL, max_size=None) as ws:
-        # Step 1: Send setup (MUST be first message)
         config = {
             "setup": {
                 "model": f"models/{GEMINI_MODEL}",
@@ -117,9 +319,7 @@ async def gemini_session(to_gemini_q, from_gemini_q, stop_event):
                     "parts": [{"text": active_system_prompt}]
                 },
                 "realtimeInputConfig": {
-                    "automaticActivityDetection": {
-                        "disabled": False,
-                    },
+                    "automaticActivityDetection": {"disabled": False},
                 },
                 "outputAudioTranscription": {},
                 "inputAudioTranscription": {},
@@ -127,20 +327,13 @@ async def gemini_session(to_gemini_q, from_gemini_q, stop_event):
         }
         await ws.send(json.dumps(config))
         logger.info("Gemini config sent, waiting for setup response...")
-
-        # Wait for setup complete
-        setup_resp = await ws.recv()
+        await ws.recv()
         logger.info("Gemini setup complete")
 
-        # Step 2: Kick Gemini into speaking first with a simulated greeting
-        await ws.send(json.dumps({
-            "realtimeInput": {
-                "text": "Hello?"
-            }
-        }))
+        # Kick Gemini into speaking first with a simulated greeting.
+        await ws.send(json.dumps({"realtimeInput": {"text": "Hello?"}}))
         logger.info("Sent greeting trigger to make Gemini speak first")
 
-        # Step 3: Run sender and receiver concurrently
         async def send_caller_audio():
             """Forward caller audio from ACS → Gemini."""
             loop = asyncio.get_event_loop()
@@ -157,7 +350,6 @@ async def gemini_session(to_gemini_q, from_gemini_q, stop_event):
                         "realtimeInput": {"audioStreamEnd": True}
                     }))
                     break
-
                 msg = {
                     "realtimeInput": {
                         "audio": {
@@ -169,7 +361,7 @@ async def gemini_session(to_gemini_q, from_gemini_q, stop_event):
                 await ws.send(json.dumps(msg))
 
         async def recv_gemini_audio():
-            """Receive Gemini audio responses → ACS."""
+            """Receive Gemini audio + transcriptions → ACS + recorder."""
             resample_state = None
             try:
                 async for message in ws:
@@ -180,32 +372,33 @@ async def gemini_session(to_gemini_q, from_gemini_q, stop_event):
                     if "serverContent" in resp:
                         sc = resp["serverContent"]
 
-                        # Model audio output (24kHz PCM)
+                        # Model audio output (24kHz PCM from Gemini).
                         if "modelTurn" in sc and "parts" in sc["modelTurn"]:
                             for part in sc["modelTurn"]["parts"]:
                                 if "inlineData" in part:
                                     audio_24k = base64.b64decode(
                                         part["inlineData"]["data"]
                                     )
-                                    # Resample 24kHz → 16kHz for ACS
+                                    # Resample 24kHz → 16kHz for ACS + recording.
                                     audio_16k, resample_state = audioop.ratecv(
                                         audio_24k, 2, 1, 24000, 16000,
                                         resample_state
                                     )
+                                    append_pcm("nethen", audio_16k)
                                     from_gemini_q.put(("audio", audio_16k))
 
-                        # Transcriptions (for logging)
                         if "inputTranscription" in sc:
                             text = sc["inputTranscription"].get("text", "")
                             if text.strip():
                                 logger.info("[Caller]: %s", text)
+                                log_event("caller", text)
 
                         if "outputTranscription" in sc:
                             text = sc["outputTranscription"].get("text", "")
                             if text.strip():
                                 logger.info("[Nethen]: %s", text)
+                                log_event("nethen", text)
 
-                        # Interruption — tell ACS to stop playing
                         if sc.get("interrupted"):
                             logger.info("Caller interrupted — stopping audio")
                             from_gemini_q.put(("stop", None))
@@ -238,9 +431,8 @@ async def gemini_session(to_gemini_q, from_gemini_q, stop_event):
                 if text is None:
                     break
                 logger.info("[Inject]: %s", text)
-                await ws.send(json.dumps({
-                    "realtimeInput": {"text": text}
-                }))
+                log_event("inject", text)
+                await ws.send(json.dumps({"realtimeInput": {"text": text}}))
 
         sender = asyncio.create_task(send_caller_audio())
         receiver = asyncio.create_task(recv_gemini_audio())
@@ -254,19 +446,17 @@ async def gemini_session(to_gemini_q, from_gemini_q, stop_event):
 
 
 # ---------------------------------------------------------------------------
-# ACS WebSocket handler — bridges caller audio with Gemini
+# ACS WebSocket handler — bridges caller audio with Gemini + recorder + whisper
 # ---------------------------------------------------------------------------
 @sock.route("/ws")
 def audio_ws(ws):
     """Handle bidirectional audio stream from ACS."""
     logger.info("ACS WebSocket connected — starting Gemini bridge")
 
-    # Queues for bridging sync (flask-sock) ↔ async (Gemini)
     to_gemini_q = queue.Queue(maxsize=500)
     from_gemini_q = queue.Queue(maxsize=500)
     stop_event = threading.Event()
 
-    # Start Gemini bridge in background thread
     gemini_thread = threading.Thread(
         target=run_gemini_bridge,
         args=(to_gemini_q, from_gemini_q, stop_event),
@@ -274,14 +464,25 @@ def audio_ws(ws):
     )
     gemini_thread.start()
 
-    # Background thread: send Gemini audio responses back to ACS
+    # Optional parallel Whisper transcription of caller audio.
+    whisper_q: "queue.Queue[bytes] | None" = None
+    whisper_thread = None
+    if WHISPER_ENABLED:
+        whisper_q = queue.Queue(maxsize=500)
+        whisper_thread = threading.Thread(
+            target=whisper_worker,
+            args=(whisper_q, stop_event),
+            daemon=True,
+        )
+        whisper_thread.start()
+
     def acs_sender():
+        """Forward Gemini audio responses back to ACS."""
         while not stop_event.is_set():
             try:
                 kind, data = from_gemini_q.get(timeout=0.5)
             except queue.Empty:
                 continue
-
             try:
                 if kind == "audio" and data:
                     b64 = base64.b64encode(data).decode()
@@ -305,7 +506,7 @@ def audio_ws(ws):
     sender_thread = threading.Thread(target=acs_sender, daemon=True)
     sender_thread.start()
 
-    # Main loop: receive ACS caller audio → forward to Gemini
+    # Main loop: receive ACS caller audio → forward to Gemini (+ recorder + whisper).
     while True:
         try:
             raw = ws.receive(timeout=120)
@@ -334,16 +535,25 @@ def audio_ws(ws):
 
             if data_b64 and not silent:
                 pcm = base64.b64decode(data_b64)
+                append_pcm("caller", pcm)
                 try:
                     to_gemini_q.put_nowait(pcm)
                 except queue.Full:
-                    pass  # Drop frame if Gemini can't keep up
+                    pass
+                if whisper_q is not None:
+                    try:
+                        whisper_q.put_nowait(pcm)
+                    except queue.Full:
+                        pass
 
-    # Cleanup
     logger.info("ACS WebSocket disconnected")
     stop_event.set()
     to_gemini_q.put(None)
+    if whisper_q is not None:
+        whisper_q.put(None)
     gemini_thread.join(timeout=5)
+    if whisper_thread is not None:
+        whisper_thread.join(timeout=10)
 
 
 # ---------------------------------------------------------------------------
@@ -352,8 +562,7 @@ def audio_ws(ws):
 @app.route("/api/callbacks", methods=["POST"])
 def callbacks():
     global call_connection_id
-    events = request.json
-    client = CallAutomationClient.from_connection_string(ACS_CONNECTION_STRING)
+    events = request.json or []
 
     for event_dict in events:
         event_type = event_dict.get("type", "")
@@ -361,6 +570,7 @@ def callbacks():
         conn_id = event_data.get("callConnectionId", "")
 
         logger.info("Event: %s", event_type)
+        log_event("acs_event", {"type": event_type, "call_id": conn_id})
 
         if event_type == "Microsoft.Communication.CallConnected":
             call_connection_id = conn_id
@@ -369,6 +579,7 @@ def callbacks():
         elif event_type == "Microsoft.Communication.CallDisconnected":
             logger.info("Call disconnected.")
             call_connection_id = None
+            finalize_recording()
 
     return Response(status=200)
 
@@ -377,25 +588,27 @@ def callbacks():
 # Trigger: POST /call
 # ---------------------------------------------------------------------------
 @app.route("/call", methods=["POST"])
+@require_auth
 def make_call():
     if not ACS_CONNECTION_STRING:
         return {"error": "ACS_CONNECTION_STRING not set"}, 400
     if not GEMINI_API_KEY:
         return {"error": "GEMINI_API_KEY not set"}, 400
+    if not tunnel_url:
+        return {"error": "tunnel not ready"}, 503
 
     global active_system_prompt
     target = request.args.get("target", TARGET_PHONE_NUMBER)
+    if not target:
+        return {"error": "target phone required (via ?target= or TARGET_PHONE_NUMBER)"}, 400
+
     prompt = request.args.get("prompt")
-    if prompt:
-        active_system_prompt = prompt
-    else:
-        active_system_prompt = DEFAULT_SYSTEM_PROMPT
+    active_system_prompt = prompt if prompt else DEFAULT_SYSTEM_PROMPT
 
     ws_url = tunnel_url.replace("https://", "wss://") + "/ws"
     callback_url = f"{tunnel_url}/api/callbacks"
 
     logger.info("Calling %s (AI agent)", target)
-    logger.info("WebSocket: %s", ws_url)
 
     media_streaming = MediaStreamingOptions(
         transport_url=ws_url,
@@ -417,6 +630,10 @@ def make_call():
     result = client.create_call(call_invite, callback_url, media_streaming=media_streaming)
     logger.info("Call created — id: %s", result.call_connection_id)
 
+    # Kick off per-call recording so transcript + WAVs collect from the start.
+    start_recording(result.call_connection_id)
+    log_event("system_prompt", active_system_prompt)
+
     return {
         "status": "calling",
         "callConnectionId": result.call_connection_id,
@@ -430,13 +647,13 @@ def make_call():
 # Inject text into the live Gemini session (mid-call prompt steering)
 # ---------------------------------------------------------------------------
 @app.route("/inject", methods=["POST"])
+@require_auth
 def inject():
-    """Feed text into Gemini as if the system nudged the agent.
+    """Feed text into Gemini mid-call.
 
     Body: {"text": "..."}  (or ?text=... query param)
     The text is delivered via realtimeInput.text — Gemini will typically
-    respond verbally unless told otherwise. Prefix with an instruction like
-    '(system note, do not read aloud:)' to hint at silent ingestion.
+    respond verbally unless told otherwise.
     """
     payload = request.get_json(silent=True) or {}
     text = payload.get("text") or request.args.get("text", "")
@@ -453,6 +670,7 @@ def inject():
 # Hangup endpoint
 # ---------------------------------------------------------------------------
 @app.route("/hangup", methods=["POST"])
+@require_auth
 def hangup():
     if not call_connection_id:
         return {"error": "No active call"}, 400
@@ -473,6 +691,8 @@ def index():
         "acsPhone": ACS_PHONE_NUMBER or "(not set)",
         "target": TARGET_PHONE_NUMBER,
         "callActive": call_connection_id is not None,
+        "whisperEnabled": WHISPER_ENABLED,
+        "authRequired": bool(AUTH_TOKEN),
         "instructions": "POST /call to start AI phone call, POST /hangup to end",
     }
 
@@ -515,6 +735,10 @@ if __name__ == "__main__":
         logger.warning("GEMINI_API_KEY not set!")
     if not ACS_CONNECTION_STRING:
         logger.warning("ACS_CONNECTION_STRING not set!")
+    if not AUTH_TOKEN:
+        logger.warning("AUTH_TOKEN not set — /call, /inject, /hangup are OPEN")
+    if WHISPER_ENABLED:
+        logger.info("Whisper parallel transcription: ENABLED (%s)", WHISPER_MODEL_SIZE)
 
     logger.info("POST %s/call to start a call with Nethen AI agent", tunnel_url)
     app.run(host="0.0.0.0", port=PORT)
