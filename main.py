@@ -41,7 +41,7 @@ load_dotenv()
 # ---------------------------------------------------------------------------
 ACS_CONNECTION_STRING = os.getenv("ACS_CONNECTION_STRING", "")
 ACS_PHONE_NUMBER = os.getenv("ACS_PHONE_NUMBER", "")
-TARGET_PHONE_NUMBER = os.getenv("TARGET_PHONE_NUMBER", "+13802777088")
+TARGET_PHONE_NUMBER = os.getenv("TARGET_PHONE_NUMBER", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = "gemini-3.1-flash-live-preview"
 GEMINI_WS_URL = (
@@ -51,13 +51,13 @@ GEMINI_WS_URL = (
 )
 PORT = int(os.getenv("PORT", "8080"))
 
-SYSTEM_PROMPT = os.getenv("SYSTEM_PROMPT", (
-    "You are Nethen, a friendly and helpful AI phone agent. "
-    "You are talking to someone on a phone call. Keep your responses "
-    "conversational, concise, and natural — like a real phone conversation. "
-    "Don't use markdown or special formatting since this is voice-only. "
-    "Be warm and personable."
-))
+DEFAULT_SYSTEM_PROMPT = (
+    "You are an AI phone agent calling on behalf of the user. "
+    "Keep your responses conversational, concise, and natural — "
+    "like a real phone conversation. Don't use markdown or special "
+    "formatting since this is voice-only. Be warm and personable."
+)
+active_system_prompt = DEFAULT_SYSTEM_PROMPT
 GEMINI_VOICE = os.getenv("GEMINI_VOICE", "Kore")
 
 # ---------------------------------------------------------------------------
@@ -70,6 +70,10 @@ logger = logging.getLogger(__name__)
 
 tunnel_url = None
 call_connection_id = None
+
+# Thread-safe queue for injecting text into the live Gemini session.
+# /inject puts strings here; the async injector task in gemini_session drains it.
+inject_queue: "queue.Queue[str]" = queue.Queue()
 
 
 # ---------------------------------------------------------------------------
@@ -110,7 +114,7 @@ async def gemini_session(to_gemini_q, from_gemini_q, stop_event):
                     },
                 },
                 "systemInstruction": {
-                    "parts": [{"text": SYSTEM_PROMPT}]
+                    "parts": [{"text": active_system_prompt}]
                 },
                 "realtimeInputConfig": {
                     "automaticActivityDetection": {
@@ -128,7 +132,15 @@ async def gemini_session(to_gemini_q, from_gemini_q, stop_event):
         setup_resp = await ws.recv()
         logger.info("Gemini setup complete")
 
-        # Step 2: Run sender and receiver concurrently
+        # Step 2: Kick Gemini into speaking first with a simulated greeting
+        await ws.send(json.dumps({
+            "realtimeInput": {
+                "text": "Hello?"
+            }
+        }))
+        logger.info("Sent greeting trigger to make Gemini speak first")
+
+        # Step 3: Run sender and receiver concurrently
         async def send_caller_audio():
             """Forward caller audio from ACS → Gemini."""
             loop = asyncio.get_event_loop()
@@ -207,11 +219,35 @@ async def gemini_session(to_gemini_q, from_gemini_q, stop_event):
                 if not stop_event.is_set():
                     logger.error("Gemini recv error: %s", e)
 
+        async def send_injections():
+            """Forward out-of-band text prompts (from /inject) → Gemini."""
+            loop = asyncio.get_event_loop()
+            # Drain anything queued before the call started.
+            while not inject_queue.empty():
+                try:
+                    inject_queue.get_nowait()
+                except queue.Empty:
+                    break
+            while not stop_event.is_set():
+                try:
+                    text = await loop.run_in_executor(
+                        None, lambda: inject_queue.get(timeout=0.5)
+                    )
+                except queue.Empty:
+                    continue
+                if text is None:
+                    break
+                logger.info("[Inject]: %s", text)
+                await ws.send(json.dumps({
+                    "realtimeInput": {"text": text}
+                }))
+
         sender = asyncio.create_task(send_caller_audio())
         receiver = asyncio.create_task(recv_gemini_audio())
+        injector = asyncio.create_task(send_injections())
 
         done, pending = await asyncio.wait(
-            [sender, receiver], return_when=asyncio.FIRST_COMPLETED
+            [sender, receiver, injector], return_when=asyncio.FIRST_COMPLETED
         )
         for t in pending:
             t.cancel()
@@ -347,11 +383,18 @@ def make_call():
     if not GEMINI_API_KEY:
         return {"error": "GEMINI_API_KEY not set"}, 400
 
+    global active_system_prompt
     target = request.args.get("target", TARGET_PHONE_NUMBER)
+    prompt = request.args.get("prompt")
+    if prompt:
+        active_system_prompt = prompt
+    else:
+        active_system_prompt = DEFAULT_SYSTEM_PROMPT
+
     ws_url = tunnel_url.replace("https://", "wss://") + "/ws"
     callback_url = f"{tunnel_url}/api/callbacks"
 
-    logger.info("Calling %s (AI agent: Nethen)", target)
+    logger.info("Calling %s (AI agent)", target)
     logger.info("WebSocket: %s", ws_url)
 
     media_streaming = MediaStreamingOptions(
@@ -381,6 +424,29 @@ def make_call():
         "agent": "Nethen",
         "voice": GEMINI_VOICE,
     }
+
+
+# ---------------------------------------------------------------------------
+# Inject text into the live Gemini session (mid-call prompt steering)
+# ---------------------------------------------------------------------------
+@app.route("/inject", methods=["POST"])
+def inject():
+    """Feed text into Gemini as if the system nudged the agent.
+
+    Body: {"text": "..."}  (or ?text=... query param)
+    The text is delivered via realtimeInput.text — Gemini will typically
+    respond verbally unless told otherwise. Prefix with an instruction like
+    '(system note, do not read aloud:)' to hint at silent ingestion.
+    """
+    payload = request.get_json(silent=True) or {}
+    text = payload.get("text") or request.args.get("text", "")
+    text = text.strip()
+    if not text:
+        return {"error": "text required"}, 400
+    if call_connection_id is None:
+        return {"error": "no active call"}, 409
+    inject_queue.put(text)
+    return {"status": "queued", "text": text}
 
 
 # ---------------------------------------------------------------------------

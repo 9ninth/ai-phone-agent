@@ -1,4 +1,6 @@
 .env
+.env.local
 __pycache__/
 *.pyc
 recordings/
+.inject_tmp.json
